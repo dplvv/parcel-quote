@@ -145,6 +145,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/hadolint"
           "$RUNNER_TEMP/hadolint" Dockerfile
           bash -n deploy/verify.sh
+          bash -n deploy/check-host.sh
           python -m pip install -r deploy/requirements.txt
           ansible-playbook -i deploy/inventory.yml deploy/site.yml --syntax-check
           echo 'Hadolint, Bash and Ansible syntax passed' >> "$GITHUB_STEP_SUMMARY"
@@ -201,9 +202,26 @@ jobs:
           echo "release=$release" >> "$GITHUB_OUTPUT"
           printf 'Tag: %s\n\nDigest: %s\n' "$REF" "$release" >> "$GITHUB_STEP_SUMMARY"
 
+  ssh:
+    name: SSH host identity
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify the remote host before deployment
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_AUDIT_PUBLIC: ${{ secrets.DEPLOY_AUDIT_PUBLIC }}
+        run: bash deploy/check-host.sh
+
   deploy:
     name: Ansible · remote Linux
-    needs: image
+    needs: [image, ssh]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     concurrency:
