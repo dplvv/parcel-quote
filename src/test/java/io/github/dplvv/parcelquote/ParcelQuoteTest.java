@@ -56,6 +56,8 @@ class ParcelQuoteTest {
         assertTrue(help.stdout().contains("<local|regional> <grams>"));
         assertTrue(help.stdout().contains("30000"));
         assertTrue(help.stdout().contains("regional 1250"));
+        assertTrue(help.stdout().contains("serve"));
+        assertTrue(help.stdout().contains("8080"));
     }
 
     @Test
