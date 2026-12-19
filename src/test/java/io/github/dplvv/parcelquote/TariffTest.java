@@ -3,11 +3,26 @@ package io.github.dplvv.parcelquote;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class TariffTest {
+    @Test
+    void everyWeightInEachHalfKiloBandHasTheSamePrice() {
+        int local = 180;
+        int regional = 260;
+        for (int firstGram = 1; firstGram <= 30_000; firstGram += 500) {
+            for (int grams = firstGram; grams < firstGram + 500; grams++) {
+                assertEquals(local, Tariff.LOCAL.priceRubles(grams), "local " + grams);
+                assertEquals(regional, Tariff.REGIONAL.priceRubles(grams), "regional " + grams);
+            }
+            local += 40;
+            regional += 65;
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({
         "1,     180,  260",
