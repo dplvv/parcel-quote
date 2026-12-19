@@ -6,3 +6,11 @@
 *.log
 .DS_Store
 .env
+.env.*
+/reports/
+__pycache__/
+*.pem
+*.key
+.venv/
+*.retry
+known_hosts
