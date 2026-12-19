@@ -1,0 +1,20 @@
+services:
+  api:
+    image: "{{ release }}"
+    container_name: parcel-quote-api
+    ports:
+      - "127.0.0.1:18080:8080"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 320m
+    pids_limit: 128
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "2"

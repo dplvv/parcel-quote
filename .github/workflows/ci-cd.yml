@@ -1,34 +1,122 @@
 name: Parcel Quote
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
 
 permissions:
   contents: read
 
+env:
+  IMAGE: ghcr.io/dplvv/parcel-quote
+
 jobs:
-  build:
+  secrets:
+    name: Gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan the complete Git history
+        run: |
+          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/gitleaks.tgz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --log-opts="--all" --redact=100 --no-banner
+          echo "Gitleaks passed · $(git rev-list --all --count) commits · 0 leaks" >> "$GITHUB_STEP_SUMMARY"
+
+  sast:
+    name: CodeQL Java
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: java-kotlin
+          build-mode: none
+          queries: security-extended
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          output: reports/codeql
+          upload: never
+      - name: Check that the Java analysis completed without alerts
+        run: |
+          python3 scripts/sast.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && !cancelled()
+        with:
+          name: codeql
+          path: reports/codeql/*.sarif
+          if-no-files-found: error
+          retention-days: 90
+
+  sca:
+    name: Maven dependencies · OSV
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Resolve all scopes and check direct and transitive dependencies
+        run: |
+          mvn -B -ntp org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree -DoutputType=json -DoutputFile=target/dependencies.json
+          python3 scripts/sca.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && !cancelled()
+        with:
+          name: dependencies
+          path: |
+            target/dependencies.json
+            reports/sca.json
+          if-no-files-found: error
+          retention-days: 90
+
+  tests:
+    name: Java 17 · unit, CLI and HTTP
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '17'
           cache: maven
           cache-dependency-path: pom.xml
-      - name: Build and test
-        run: mvn -B -ntp clean verify
-      - name: Check executable JAR
+      - name: Run JUnit tests and verify the executable JAR
         run: |
-          jar=target/parcel-quote.jar
-          actual=$(java -jar "$jar" regional 1250)
-          echo "$actual"
-          test "$actual" = '{"zone":"regional","grams":1250,"rubles":390}'
+          mvn -B -ntp clean verify
           cd target
+          test "$(java -jar parcel-quote.jar local 501)" = '{"zone":"local","grams":501,"rubles":220}'
           sha256sum parcel-quote.jar > SHA256SUMS
-      - uses: actions/upload-artifact@v7
+          grep -h 'Tests run:' surefire-reports/*.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && !cancelled()
+        with:
+          name: junit
+          path: target/surefire-reports/TEST-*.xml
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: parcel-quote-jar
           path: |
@@ -37,50 +125,118 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  infrastructure:
+    name: Hadolint and Ansible syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: deploy/requirements.txt
+      - name: Check Dockerfile, shell and playbook
+        run: |
+          curl -fsSL --retry 3 https://github.com/hadolint/hadolint/releases/download/v2.17.0/hadolint-linux-x86_64 -o "$RUNNER_TEMP/hadolint"
+          echo "f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3  $RUNNER_TEMP/hadolint" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/hadolint"
+          "$RUNNER_TEMP/hadolint" Dockerfile
+          bash -n deploy/verify.sh
+          python -m pip install -r deploy/requirements.txt
+          ansible-playbook -i deploy/inventory.yml deploy/site.yml --syntax-check
+          echo 'Hadolint, Bash and Ansible syntax passed' >> "$GITHUB_STEP_SUMMARY"
+
   image:
-    needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Docker build, E2E and GHCR
+    needs: [secrets, sast, sca, tests, infrastructure]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
       packages: write
-    env:
-      IMAGE: ghcr.io/${{ github.repository }}
+    outputs:
+      release: ${{ steps.publish.outputs.release }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and publish
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:1.0.0
-            ${{ env.IMAGE }}:sha-${{ github.sha }}
-          labels: |
-            org.opencontainers.image.revision=${{ github.sha }}
-      - name: Pull and run the published image
+      - name: Build once for the target platform
         run: |
-          ref="$IMAGE:sha-$GITHUB_SHA"
-          docker pull "$ref"
-          actual=$(docker run --rm "$ref" local 501)
-          echo "$actual"
-          test "$actual" = '{"zone":"local","grams":501,"rubles":220}'
-      - name: Check that the container rejects zero weight
+          version=$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("pom.xml").findtext("{*}version"))')
+          ref="$IMAGE:$version-${GITHUB_SHA:0:12}-$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          docker build --pull --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$ref" .
+          echo "REF=$ref" >> "$GITHUB_ENV"
+      - name: Check the runtime and run delivery scenarios over HTTP
         run: |
-          ref="$IMAGE:sha-$GITHUB_SHA"
-          status=0
-          docker run --rm "$ref" local 0 > quote.txt 2> error.txt || status=$?
-          test "$status" = 2
-          test ! -s quote.txt
-          grep -F '1 to 30000 grams' error.txt
+          docker run --rm --entrypoint sh "$REF" -ec 'test "$(id -u)" = 10001 && test ! -e /src && ! command -v mvn && ! command -v javac'
+          docker run -d --name test-quote --read-only --tmpfs /tmp:rw,noexec,nosuid,size=32m --cap-drop ALL --security-opt no-new-privileges --memory 320m --pids-limit 128 -p 127.0.0.1:18080:8080 "$REF"
+          trap 'docker rm -f test-quote' EXIT
+          python3 tests/e2e.py http://127.0.0.1:18080 --report reports/e2e.xml | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && !cancelled()
+        with:
+          name: e2e
+          path: reports/e2e.xml
+          if-no-files-found: error
+          retention-days: 90
+      - name: Publish the tested image and verify its digest
+        id: publish
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          unset GHCR_TOKEN
+          trap 'docker logout ghcr.io' EXIT
+          tested=$(docker inspect --format '{{.Id}}' "$REF")
+          docker push "$REF" | tee "$RUNNER_TEMP/push.log"
+          digest=$(awk '/digest: sha256:/ {print $3}' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          release="$IMAGE@$digest"
+          docker pull "$release"
+          test "$tested" = "$(docker inspect --format '{{.Id}}' "$release")"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          printf 'Tag: %s\n\nDigest: %s\n' "$REF" "$release" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Ansible · remote Linux
+    needs: image
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: parcel-quote-server
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: deploy/requirements.txt
+      - name: Install the pinned Ansible version
+        run: python -m pip install -r deploy/requirements.txt
+      - name: Check that the commit is still at the tip of main
+        run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - name: Deploy over SSH, verify HTTP and repeat without changes
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          RELEASE: ${{ needs.image.outputs.release }}
+        run: |
+          bash deploy/verify.sh
+          sed 's/^/    /' reports/deploy.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: deployment
+          path: reports/deploy.txt
+          if-no-files-found: error
+          retention-days: 90

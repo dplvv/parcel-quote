@@ -1,0 +1,9 @@
+all:
+  hosts:
+    quote:
+      ansible_host: "{{ lookup('ansible.builtin.env', 'DEPLOY_HOST', default=undef()) }}"
+      ansible_user: "{{ lookup('ansible.builtin.env', 'DEPLOY_USER', default=undef()) }}"
+      ansible_port: "{{ lookup('ansible.builtin.env', 'DEPLOY_PORT') | default('22', true) | int }}"
+      ansible_python_interpreter: /usr/bin/python3
+      ansible_ssh_retries: 3
+      ansible_ssh_common_args: "-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes"

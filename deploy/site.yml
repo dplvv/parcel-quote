@@ -1,0 +1,94 @@
+---
+- name: Deploy the verified Parcel Quote release over SSH
+  hosts: quote
+  gather_facts: false
+  vars:
+    release: "{{ lookup('ansible.builtin.env', 'RELEASE', default=undef()) }}"
+    app_dir: ".parcel-quote"
+    api: "http://127.0.0.1:18080"
+  tasks:
+    - name: Require an immutable digest from the project registry
+      ansible.builtin.assert:
+        that:
+          - release is match('^ghcr[.]io/dplvv/parcel-quote@sha256:[0-9a-f]{64}$')
+        quiet: true
+
+    - name: Wait for SSH and the Python interpreter
+      ansible.builtin.wait_for_connection:
+        timeout: 100
+        connect_timeout: 7
+        sleep: 3
+      no_log: true
+
+    - name: Check Docker Engine and Compose on the target
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - docker --context rootless ps --quiet
+        - docker --context rootless compose version --short
+      changed_when: false
+
+    - name: Prepare the application directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Render the deployment manifest
+      ansible.builtin.template:
+        src: compose.yaml.j2
+        dest: "{{ app_dir }}/compose.yaml"
+        mode: "0600"
+
+    - name: Reconcile the running container with the published digest
+      community.docker.docker_compose_v2:
+        cli_context: rootless
+        project_src: "{{ app_dir }}"
+        project_name: parcel-quote
+        state: present
+        pull: missing
+        build: never
+        recreate: auto
+
+    - name: Wait for the remote API to become ready
+      ansible.builtin.uri:
+        url: "{{ api }}/health"
+        use_proxy: false
+        timeout: 3
+        status_code: 200
+      register: health
+      until: health.status == 200 and health.json.status | default('') == 'ok'
+      retries: 20
+      delay: 2
+
+    - name: Request a real delivery quote on the target
+      ansible.builtin.uri:
+        url: "{{ api }}/quote?zone=regional&grams=1250"
+        use_proxy: false
+        status_code: 200
+      register: result
+      failed_when: >-
+        result.status != 200 or
+        result.json != {'zone': 'regional', 'grams': 1250, 'rubles': 390}
+
+    - name: Verify the running release and record the container identity
+      ansible.builtin.command:
+        argv:
+          - docker
+          - --context
+          - rootless
+          - container
+          - inspect
+          - --format
+          - !unsafe '{{.Config.Image}} {{.Id}} {{.State.Running}} {{.State.StartedAt}}'
+          - parcel-quote-api
+      changed_when: false
+      register: running
+      failed_when: >-
+        running.rc != 0 or running.stdout.split()[0] != release or
+        running.stdout.split()[2] != 'true'
+
+    - name: Show only the verified non-sensitive result
+      ansible.builtin.debug:
+        msg:
+          - "HTTP {{ result.status }} regional 1250 g = {{ result.json.rubles }} RUB"
+          - "Identity {{ running.stdout }}"
