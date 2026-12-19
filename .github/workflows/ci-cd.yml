@@ -1,0 +1,78 @@
+name: Parcel Quote
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: pom.xml
+      - name: Build and test
+        run: mvn -B -ntp clean verify
+      - name: Check executable JAR
+        run: |
+          jar=target/parcel-quote.jar
+          actual=$(java -jar "$jar" regional 1250)
+          echo "$actual"
+          test "$actual" = '{"zone":"regional","grams":1250,"rubles":390}'
+          cd target
+          sha256sum parcel-quote.jar > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: parcel-quote-jar
+          path: |
+            target/parcel-quote.jar
+            target/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 90
+
+  image:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:1.0.0
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Pull and run the published image
+        run: |
+          ref="$IMAGE:sha-$GITHUB_SHA"
+          docker pull "$ref"
+          actual=$(docker run --rm "$ref" local 501)
+          echo "$actual"
+          test "$actual" = '{"zone":"local","grams":501,"rubles":220}'
