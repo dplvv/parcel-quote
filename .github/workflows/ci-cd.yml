@@ -76,3 +76,11 @@ jobs:
           actual=$(docker run --rm "$ref" local 501)
           echo "$actual"
           test "$actual" = '{"zone":"local","grams":501,"rubles":220}'
+      - name: Check that the container rejects zero weight
+        run: |
+          ref="$IMAGE:sha-$GITHUB_SHA"
+          status=0
+          docker run --rm "$ref" local 0 > quote.txt 2> error.txt || status=$?
+          test "$status" = 2
+          test ! -s quote.txt
+          grep -F '1 to 30000 grams' error.txt
